@@ -1,0 +1,398 @@
+name: Rakit APK
+on: [push, workflow_dispatch]
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          cat > AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.saya.duapanel">
+            <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE"/>
+            <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"/>
+            <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>
+            <application android:label="Dua Panel" android:icon="@android:drawable/sym_def_app_icon"
+                android:theme="@android:style/Theme.DeviceDefault" android:requestLegacyExternalStorage="true">
+              <activity android:name=".M" android:exported="true" android:configChanges="orientation|screenSize">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <provider android:name=".M$P" android:authorities="com.saya.duapanel.p"
+                  android:exported="false" android:grantUriPermissions="true"/>
+            </application>
+          </manifest>
+          EOF
+          cat > M.java <<'EOF'
+          package com.saya.duapanel;
+          import android.app.*;
+          import android.content.*;
+          import android.content.pm.*;
+          import android.database.*;
+          import android.graphics.Typeface;
+          import android.net.Uri;
+          import android.os.*;
+          import android.provider.Settings;
+          import android.text.TextUtils;
+          import android.text.format.Formatter;
+          import android.view.*;
+          import android.webkit.MimeTypeMap;
+          import android.widget.*;
+          import java.io.*;
+          import java.nio.file.Files;
+          import java.util.*;
+          import java.util.zip.*;
+
+          public class M extends Activity {
+            File[] dir = new File[2];
+            ArrayList<File>[] items = new ArrayList[2];
+            ArrayAdapter<String>[] ad = new ArrayAdapter[2];
+            TextView[] head = new TextView[2];
+            int act = 0;
+            boolean asked;
+            File top = Environment.getExternalStorageDirectory();
+            interface Job { void run() throws Exception; }
+
+            public void onCreate(Bundle b) {
+              super.onCreate(b);
+              LinearLayout root = new LinearLayout(this);
+              root.setOrientation(1);
+              LinearLayout panes = new LinearLayout(this);
+              for (int i = 0; i < 2; i++) {
+                final int p = i;
+                dir[p] = top;
+                items[p] = new ArrayList<>();
+                LinearLayout c = new LinearLayout(this);
+                c.setOrientation(1);
+                head[p] = new TextView(this);
+                head[p].setPadding(10, 16, 10, 16);
+                head[p].setSingleLine();
+                head[p].setEllipsize(TextUtils.TruncateAt.START);
+                head[p].setOnClickListener(x -> { act = p; refresh(); });
+                ListView lv = new ListView(this);
+                ad[p] = new ArrayAdapter<String>(this, android.R.layout.simple_list_item_1) {
+                  public View getView(int n, View v, ViewGroup g) {
+                    TextView t = (TextView) super.getView(n, v, g);
+                    t.setTextSize(13);
+                    t.setPadding(10, 18, 10, 18);
+                    t.setMinHeight(0);
+                    return t;
+                  }
+                };
+                lv.setAdapter(ad[p]);
+                lv.setOnItemClickListener((a, v, n, id) -> { act = p; File f = items[p].get(n); safe(() -> open(f)); refresh(); });
+                lv.setOnItemLongClickListener((a, v, n, id) -> {
+                  act = p;
+                  File f = items[p].get(n);
+                  if (!f.equals(dir[p].getParentFile())) menu(f);
+                  refresh();
+                  return true;
+                });
+                c.addView(head[p]);
+                c.addView(lv);
+                panes.addView(c, new LinearLayout.LayoutParams(0, -1, 1));
+              }
+              root.addView(panes, new LinearLayout.LayoutParams(-1, 0, 1));
+              LinearLayout bar = new LinearLayout(this);
+              for (String s : new String[]{"+Folder", "+File", "Samakan", "Segarkan"}) {
+                Button x = new Button(this);
+                x.setText(s);
+                x.setTextSize(11);
+                x.setAllCaps(false);
+                x.setOnClickListener(v -> {
+                  if (s.equals("Samakan")) dir[1 - act] = dir[act];
+                  if (s.startsWith("+")) ask("Nama baru", "", name -> bg(() -> {
+                    File n = new File(dir[act], name);
+                    if (!(s.equals("+File") ? n.createNewFile() : n.mkdir())) throw new IOException("Nama sudah ada atau tidak valid");
+                  }));
+                  refresh();
+                });
+                bar.addView(x, new LinearLayout.LayoutParams(0, -2, 1));
+              }
+              root.addView(bar);
+              setContentView(root);
+            }
+
+            public void onResume() {
+              super.onResume();
+              boolean ok = Build.VERSION.SDK_INT >= 30 ? Environment.isExternalStorageManager()
+                  : checkSelfPermission("android.permission.WRITE_EXTERNAL_STORAGE") == 0;
+              if (!ok && !asked) {
+                asked = true;
+                if (Build.VERSION.SDK_INT >= 30)
+                  startActivity(new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:" + getPackageName())));
+                else requestPermissions(new String[]{"android.permission.WRITE_EXTERNAL_STORAGE"}, 1);
+              }
+              refresh();
+            }
+
+            public void onRequestPermissionsResult(int c, String[] p, int[] r) { refresh(); }
+
+            public void onBackPressed() {
+              if (dir[act].equals(top)) super.onBackPressed();
+              else { dir[act] = dir[act].getParentFile(); refresh(); }
+            }
+
+            void refresh() {
+              for (int p = 0; p < 2; p++) {
+                while (!dir[p].exists() && !dir[p].equals(top)) dir[p] = dir[p].getParentFile();
+                items[p].clear();
+                ad[p].clear();
+                if (!dir[p].equals(top)) { items[p].add(dir[p].getParentFile()); ad[p].add("⬅ .."); }
+                File[] l = dir[p].listFiles();
+                if (l != null) {
+                  Arrays.sort(l, (a, b) -> a.isDirectory() != b.isDirectory() ? (a.isDirectory() ? -1 : 1) : a.getName().compareToIgnoreCase(b.getName()));
+                  for (File f : l) {
+                    items[p].add(f);
+                    ad[p].add(f.isDirectory() ? "📁 " + f.getName() : "📄 " + f.getName() + "\n" + Formatter.formatFileSize(this, f.length()));
+                  }
+                }
+                head[p].setText((p == act ? "● " : "") + dir[p].getPath().replace(top.getPath(), "Internal"));
+              }
+            }
+
+            void open(File f) throws Exception {
+              if (f.isDirectory()) {
+                if (f.listFiles() == null) toast("Folder tidak bisa dibuka");
+                else dir[act] = f;
+                return;
+              }
+              String n = f.getName().toLowerCase(), m = mime(n);
+              if (n.endsWith(".apk")) pick(f, "Lihat isi", "Ekstrak ke sebelah", "Info APK", "Pasang");
+              else if (n.endsWith(".zip") || n.endsWith(".jar")) pick(f, "Lihat isi", "Ekstrak ke sebelah");
+              else if (m.startsWith("image/") || m.startsWith("video/") || m.startsWith("audio/") || m.endsWith("pdf")) view(f);
+              else {
+                if (f.length() < 100000) {
+                  byte[] d = Files.readAllBytes(f.toPath());
+                  String s = new String(d, "UTF-8");
+                  if (s.indexOf(0) < 0 && Arrays.equals(d, s.getBytes("UTF-8"))) { edit(f, s); return; }
+                }
+                pick(f, "Lihat hex", "Buka dengan aplikasi lain");
+              }
+            }
+
+            void pick(File f, String... o) {
+              new AlertDialog.Builder(this).setTitle(f.getName()).setItems(o, (d, w) -> safe(() -> {
+                switch (o[w]) {
+                  case "Lihat isi":
+                    StringBuilder s = new StringBuilder();
+                    try (ZipFile z = new ZipFile(f)) {
+                      for (ZipEntry e : Collections.list(z.entries())) {
+                        s.append(e.getName()).append('\n');
+                        if (s.length() > 100000) break;
+                      }
+                    }
+                    show(f.getName(), s.toString());
+                    break;
+                  case "Ekstrak ke sebelah":
+                    File t = free(dir[1 - act], f.getName().substring(0, f.getName().lastIndexOf('.')));
+                    bg(() -> unzip(f, t));
+                    break;
+                  case "Info APK":
+                    PackageInfo k = getPackageManager().getPackageArchiveInfo(f.getPath(), PackageManager.GET_PERMISSIONS);
+                    if (k == null) toast("APK tidak terbaca");
+                    else show("Info APK", "Paket: " + k.packageName + "\nVersi: " + k.versionName + "\nIzin:\n"
+                        + (k.requestedPermissions == null ? "-" : String.join("\n", k.requestedPermissions)));
+                    break;
+                  case "Lihat hex": hex(f); break;
+                  default: view(f);
+                }
+              })).show();
+            }
+
+            void menu(File f) {
+              String[] o = {"Salin ke sebelah", "Pindah ke sebelah", "Ganti nama", "Hapus", "Kompres ZIP", "Info", "Buka dengan aplikasi lain"};
+              new AlertDialog.Builder(this).setTitle(f.getName()).setItems(o, (d, w) -> {
+                File to = dir[1 - act];
+                if (w == 0) bg(() -> copy(f, free(to, f.getName())));
+                if (w == 1) bg(() -> {
+                  if (to.equals(f.getParentFile())) return;
+                  File x = free(to, f.getName());
+                  guard(f, x);
+                  if (!f.renameTo(x)) { copy(f, x); delete(f); }
+                });
+                if (w == 2) ask("Nama baru", f.getName(), s -> {
+                  File n = new File(f.getParentFile(), s);
+                  if (n.exists() || !f.renameTo(n)) toast("Gagal ganti nama");
+                  refresh();
+                });
+                if (w == 3) new AlertDialog.Builder(this).setMessage("Hapus permanen " + f.getName() + "?")
+                    .setPositiveButton("Hapus", (a, b) -> bg(() -> delete(f))).setNegativeButton("Batal", null).show();
+                if (w == 4) bg(() -> {
+                  File out = free(to, f.getName() + ".zip");
+                  guard(f, out);
+                  try (ZipOutputStream z = new ZipOutputStream(new FileOutputStream(out))) { add(z, f, f.getName()); }
+                });
+                if (w == 5) show("Info", f.getPath() + (f.isDirectory() ? "" : "\n" + f.length() + " byte") + "\nDiubah: " + new Date(f.lastModified()));
+                if (w == 6) { if (f.isDirectory()) toast("Ini folder"); else view(f); }
+              }).show();
+            }
+
+            File free(File d, String n) {
+              File f = new File(d, n);
+              int k = n.lastIndexOf('.');
+              if (k < 1) k = n.length();
+              for (int i = 1; f.exists(); i++) f = new File(d, n.substring(0, k) + " (" + i + ")" + n.substring(k));
+              return f;
+            }
+
+            void guard(File s, File d) throws IOException {
+              if (d.getCanonicalPath().startsWith(s.getCanonicalPath() + "/")) throw new IOException("Tujuan ada di dalam folder sumber");
+            }
+
+            void pipe(InputStream in, OutputStream out) throws IOException {
+              byte[] b = new byte[65536];
+              for (int n; (n = in.read(b)) > 0; ) out.write(b, 0, n);
+            }
+
+            File[] list(File f) throws IOException {
+              File[] l = f.listFiles();
+              if (l == null) throw new IOException("Tidak bisa membaca " + f.getName());
+              return l;
+            }
+
+            void copy(File s, File d) throws IOException {
+              guard(s, d);
+              if (s.isDirectory()) {
+                if (!d.mkdirs() && !d.isDirectory()) throw new IOException("Gagal membuat folder");
+                for (File c : list(s)) copy(c, new File(d, c.getName()));
+              } else try (InputStream in = new FileInputStream(s); OutputStream out = new FileOutputStream(d)) { pipe(in, out); }
+            }
+
+            void delete(File f) throws IOException {
+              if (f.isDirectory()) for (File c : list(f)) delete(c);
+              if (!f.delete()) throw new IOException("Gagal menghapus " + f.getName());
+            }
+
+            void add(ZipOutputStream z, File f, String n) throws IOException {
+              if (f.isDirectory()) {
+                z.putNextEntry(new ZipEntry(n + "/"));
+                for (File c : list(f)) add(z, c, n + "/" + c.getName());
+              } else {
+                z.putNextEntry(new ZipEntry(n));
+                try (InputStream in = new FileInputStream(f)) { pipe(in, z); }
+              }
+            }
+
+            void unzip(File f, File to) throws IOException {
+              to.mkdirs();
+              String base = to.getCanonicalPath() + "/";
+              try (ZipFile z = new ZipFile(f)) {
+                for (ZipEntry e : Collections.list(z.entries())) {
+                  File o = new File(to, e.getName());
+                  if (!o.getCanonicalPath().startsWith(base)) continue;
+                  if (e.isDirectory()) { o.mkdirs(); continue; }
+                  o.getParentFile().mkdirs();
+                  try (InputStream in = z.getInputStream(e); OutputStream out = new FileOutputStream(o)) { pipe(in, out); }
+                }
+              }
+            }
+
+            void edit(File f, String text) {
+              EditText e = new EditText(this);
+              e.setText(text);
+              e.setTextSize(12);
+              e.setTypeface(Typeface.MONOSPACE);
+              new AlertDialog.Builder(this).setTitle(f.getName()).setView(e).setCancelable(false)
+                  .setPositiveButton("Simpan", (d, w) -> {
+                    String s = e.getText().toString();
+                    bg(() -> Files.write(f.toPath(), s.getBytes("UTF-8")));
+                  }).setNegativeButton("Tutup", null).show();
+            }
+
+            void hex(File f) throws IOException {
+              byte[] b = new byte[4096];
+              int n;
+              try (InputStream in = new FileInputStream(f)) { n = in.read(b); }
+              StringBuilder s = new StringBuilder();
+              for (int i = 0; i < n; i += 8) {
+                s.append(String.format("%06X ", i));
+                String t = "";
+                for (int j = i; j < i + 8; j++) {
+                  s.append(j < n ? String.format("%02X ", b[j]) : "   ");
+                  if (j < n) t += b[j] > 31 && b[j] < 127 ? (char) b[j] : '.';
+                }
+                s.append(t).append('\n');
+              }
+              show(f.getName(), s.toString());
+            }
+
+            void show(String title, String s) {
+              TextView t = new TextView(this);
+              t.setText(s);
+              t.setTypeface(Typeface.MONOSPACE);
+              t.setTextSize(11);
+              t.setPadding(24, 16, 24, 16);
+              ScrollView v = new ScrollView(this);
+              v.addView(t);
+              new AlertDialog.Builder(this).setTitle(title).setView(v).setPositiveButton("Tutup", null).show();
+            }
+
+            void ask(String title, String preset, java.util.function.Consumer<String> done) {
+              EditText e = new EditText(this);
+              e.setText(preset);
+              new AlertDialog.Builder(this).setTitle(title).setView(e).setPositiveButton("OK", (d, w) -> {
+                String s = e.getText().toString().trim();
+                if (s.isEmpty() || s.contains("/")) toast("Nama tidak valid");
+                else done.accept(s);
+              }).setNegativeButton("Batal", null).show();
+            }
+
+            static String mime(String n) {
+              String m = MimeTypeMap.getSingleton().getMimeTypeFromExtension(n.substring(n.lastIndexOf('.') + 1).toLowerCase());
+              return m == null ? "*/*" : m;
+            }
+
+            void view(File f) {
+              Uri u = new Uri.Builder().scheme("content").authority("com.saya.duapanel.p").path(f.getPath()).build();
+              safe(() -> startActivity(new Intent(Intent.ACTION_VIEW).setDataAndType(u, mime(f.getName())).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)));
+            }
+
+            void toast(String s) { Toast.makeText(this, s, 1).show(); }
+
+            void safe(Job j) {
+              try { j.run(); } catch (Exception e) { toast("Gagal: " + e.getMessage()); }
+            }
+
+            void bg(Job j) {
+              ProgressDialog d = ProgressDialog.show(this, null, "Memproses...", true, false);
+              new Thread(() -> {
+                String r = "Selesai";
+                try { j.run(); } catch (Throwable e) { r = "Gagal: " + e.getMessage(); }
+                String msg = r;
+                runOnUiThread(() -> { d.dismiss(); toast(msg); refresh(); });
+              }).start();
+            }
+
+            public static class P extends ContentProvider {
+              public boolean onCreate() { return true; }
+              public ParcelFileDescriptor openFile(Uri u, String mode) throws FileNotFoundException {
+                return ParcelFileDescriptor.open(new File(u.getPath()), ParcelFileDescriptor.MODE_READ_ONLY);
+              }
+              public Cursor query(Uri u, String[] p, String s, String[] a, String o) {
+                File f = new File(u.getPath());
+                MatrixCursor c = new MatrixCursor(new String[]{"_display_name", "_size"});
+                c.addRow(new Object[]{f.getName(), f.length()});
+                return c;
+              }
+              public String getType(Uri u) { return mime(u.getPath()); }
+              public Uri insert(Uri u, ContentValues v) { return null; }
+              public int delete(Uri u, String s, String[] a) { return 0; }
+              public int update(Uri u, ContentValues v, String s, String[] a) { return 0; }
+            }
+          }
+          EOF
+          BT=$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -1)
+          AJ=$(ls $ANDROID_HOME/platforms/*/android.jar | sort -V | tail -1)
+          mkdir cls dex
+          $BT/aapt2 link -I $AJ --manifest AndroidManifest.xml -o u.apk --min-sdk-version 26 --target-sdk-version 34 --version-code 1 --version-name 1.0
+          javac -encoding utf-8 -source 8 -target 8 -classpath $AJ -d cls M.java
+          $BT/d8 --min-api 26 --lib $AJ --output dex $(find cls -name '*.class')
+          zip -j u.apk dex/classes.dex
+          $BT/zipalign -f 4 u.apk a.apk
+          keytool -genkeypair -keystore k.jks -storepass android -keypass android -alias a -keyalg RSA -keysize 2048 -validity 10000 -dname CN=a
+          $BT/apksigner sign --ks k.jks --ks-pass pass:android --out DuaPanel.apk a.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DuaPanel
+          path: DuaPanel.apk
